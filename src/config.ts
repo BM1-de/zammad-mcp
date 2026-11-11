@@ -40,6 +40,13 @@ export interface ServerConfig {
    * verbatim. Overridable per tool call via `quote_history`.
    */
   defaultQuoteHistory: QuoteHistory;
+  /**
+   * Login or e-mail of the agent whose name goes into the signature and the
+   * From display name instead of the token owner (ZAMMAD_SIGN_AS). For a
+   * service account that drafts replies on behalf of a person. Empty = token
+   * owner. Overridable per tool call via `sign_as`.
+   */
+  signAs: string;
 }
 
 function parseList(raw: string | undefined): string[] {
@@ -81,5 +88,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     requiredGreeting: env.ZAMMAD_REQUIRED_GREETING?.trim() ?? "",
     defaultQuoteLocale,
     defaultQuoteHistory,
+    signAs: env.ZAMMAD_SIGN_AS?.trim() ?? "",
   };
 }

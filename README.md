@@ -31,6 +31,10 @@ What the server does automatically:
   containing commas (`"Doe, Jane" <jane@example.com>`) stay intact, and are
   written as bare addresses — Zammad's recipient field splits a draft's CC at
   every comma, even inside a quoted display name.
+- Marks the draft as a reply (`subtype: "reply"`) and writes the subject
+  without a prefix, like Zammad's own reply form. Zammad prepends its
+  configured reply prefix (setting `ticket_subject_re`, e.g. `RE`) when the
+  mail is sent.
 - Filters configured self-addresses out of CC (so you don't reply to
   yourself).
 - Fetches the signature template fresh from Zammad and resolves all
@@ -52,7 +56,15 @@ What you provide:
   `/#ticket/zoom/<id>`).
 - `reply_html` — the actual reply body as HTML with a nested `<div>`
   structure (see validation below).
-- `signature_id` (optional, default `1`) — which signature to render.
+- `signature_id` (optional) — which signature to render. Defaults to the
+  signature configured on the ticket's group (fallback `1`); with a different
+  one, Zammad would append the group signature again below the quote.
+- `sign_as` (optional) — login or e-mail of the agent whose name goes into the
+  signature and the From display name (default `ZAMMAD_SIGN_AS`, else the
+  token owner). For a service account drafting on behalf of a person.
+- `keep_existing` (optional, default `false`) — leave an existing shared draft
+  untouched and return `DRAFT_EXISTS` instead of overwriting it (for automated
+  runs).
 - `extra_cc` (optional) — additional CC addresses to add on top of the
   automatic Reply-All set.
 - `quote_locale` (optional, `en` or `de`) — language for the quote block's
@@ -138,7 +150,7 @@ The tool puts one empty line (`<div><br></div>`) between the end of
   "to": "customer@example.com",
   "cc": "colleague@example.com",
   "from": "Jane Doe <support@example.com>",
-  "subject": "RE: Question about hosting",
+  "subject": "Question about hosting",
   "in_reply_to": "<abc123@example.com>",
   "reference_article_id": 98765,
   "draft_id": null
@@ -215,7 +227,8 @@ Node 18 or higher.
 |---|---|---|
 | `ZAMMAD_URL` | yes | REST base URL, e.g. `https://mail.example.com/api/v1/`. |
 | `ZAMMAD_HTTP_TOKEN` | yes | API token (Profile → Token Access in Zammad). |
-| `ZAMMAD_SELF_EMAILS` | no | Comma-separated list of own addresses that should never appear in CC. Default: empty (no filtering). |
+| `ZAMMAD_SIGN_AS` | no | Login or e-mail of the agent to sign drafts as (service accounts). Default: token owner. |
+| `ZAMMAD_SELF_EMAILS` | no | Comma-separated list of own addresses that should never appear in CC, in addition to Zammad's own sender addresses (`/email_addresses`, at least the ticket group's address), which are always dropped. Default: empty. |
 | `ZAMMAD_BANNED_NAMES` | no | Comma-separated list of name patterns the reply body must not contain (typically: your own name, because the signature already supplies it). Default: empty. |
 | `ZAMMAD_REQUIRED_GREETING` | no | If set, every reply body must contain this string (case-insensitive). Default: empty. |
 | `ZAMMAD_QUOTE_LOCALE` | no | Default locale for the quote-block lead-in. Either `en` (default) or `de`. Per-call overridable via the `quote_locale` tool parameter. |

@@ -18,6 +18,7 @@ interface ZammadArticle {
   id: number;
   sender?: string;
   type?: string;
+  internal?: boolean;
   from?: string;
   to?: string;
   cc?: string;
@@ -29,21 +30,48 @@ interface ZammadArticle {
 }
 
 interface ZammadUser {
+  id?: number;
+  login?: string;
+  email?: string;
   firstname?: string;
   lastname?: string;
 }
 
+/** Agent to sign as (login or e-mail), or the token owner when empty. */
+async function resolveSigner(client: ZammadClient, signAs: string): Promise<ZammadUser> {
+  if (!signAs) return client.request<ZammadUser>("/users/me");
+  const hits = await client.request<ZammadUser[]>("/users/search", {
+    params: { query: signAs, limit: 10 },
+  });
+  const wanted = signAs.toLowerCase();
+  const match = (hits ?? []).find(
+    (u) => u.login?.toLowerCase() === wanted || u.email?.toLowerCase() === wanted,
+  );
+  if (!match?.id) throw new Error(`sign_as: no Zammad user with login or e-mail "${signAs}".`);
+  return match;
+}
+
 interface ZammadTicket {
   group_id?: number;
+  customer_id?: number;
 }
 
 interface ZammadGroup {
   name?: string;
   email_address_id?: number;
+  signature_id?: number | null;
 }
 
 interface ZammadEmailAddress {
   email?: string;
+}
+
+interface GroupContext {
+  fromHeader: string;
+  /** Signature configured on the ticket's group, if any. */
+  groupSignatureId: number | null;
+  /** All sender addresses Zammad owns (falls back to the group's own address). */
+  ownAddresses: string[];
 }
 
 async function findReplyTargetArticle(
@@ -56,14 +84,24 @@ async function findReplyTargetArticle(
   if (!articles.length) {
     throw new Error(`Ticket ${ticketId} has no articles — cannot build a reply.`);
   }
-  const customerEmails = articles.filter(
-    (a) => a.sender === "Customer" && a.type === "email",
-  );
-  return customerEmails.length > 0 ? customerEmails[customerEmails.length - 1]! : articles[articles.length - 1]!;
+  // Never reply to an internal note: its text would be quoted to the customer.
+  // Prefer the newest customer e-mail, then any customer article (web form, phone),
+  // then any customer-visible article.
+  const visible = articles.filter((a) => !a.internal);
+  const customer = visible.filter((a) => a.sender === "Customer");
+  const target =
+    customer.filter((a) => a.type === "email").at(-1) ?? customer.at(-1) ?? visible.at(-1);
+  if (!target) {
+    throw new Error(`Ticket ${ticketId} has only internal notes — nothing to reply to.`);
+  }
+  return target;
 }
 
-async function buildFromHeader(client: ZammadClient, ticketId: number): Promise<string> {
-  const user = await client.request<ZammadUser>("/users/me");
+async function resolveGroupContext(
+  client: ZammadClient,
+  ticketId: number,
+  user: ZammadUser,
+): Promise<GroupContext> {
   const ticket = await client.request<ZammadTicket>(`/tickets/${ticketId}`);
   if (!ticket.group_id) {
     throw new Error(`Ticket ${ticketId} has no group_id — cannot build a from-header.`);
@@ -81,7 +119,30 @@ async function buildFromHeader(client: ZammadClient, ticketId: number): Promise<
     throw new Error(`email_address ${group.email_address_id} has no email field.`);
   }
   const display = `${(user.firstname ?? "").trim()} ${(user.lastname ?? "").trim()}`.trim();
-  return display ? `${display} <${addr.email}>` : `<${addr.email}>`;
+
+  // Zammad's own addresses never belong in a Reply-All CC (a customer writing to
+  // support@ratingstar.de would otherwise get it back as CC). The index needs admin
+  // rights on some tokens, so the group's own address is the guaranteed minimum.
+  const ownAddresses = [addr.email];
+  try {
+    const all = await client.request<ZammadEmailAddress[]>("/email_addresses");
+    for (const a of all) if (a.email) ownAddresses.push(a.email);
+  } catch {
+    // keep the group address only
+  }
+
+  return {
+    fromHeader: display ? `${display} <${addr.email}>` : `<${addr.email}>`,
+    groupSignatureId: group.signature_id ?? null,
+    ownAddresses,
+  };
+}
+
+async function hasSharedDraft(client: ZammadClient, ticketId: number): Promise<boolean> {
+  const resp = await client.request<{ shared_draft_id?: number | null }>(
+    `/tickets/${ticketId}/shared_draft`,
+  );
+  return resp.shared_draft_id != null;
 }
 
 export function registerSharedDraftTools(
@@ -98,7 +159,8 @@ export function registerSharedDraftTools(
       "Renders the agent's signature fresh from Zammad (with placeholder substitution and lazy",
       "loading of related objects) and appends the original article as a localised <blockquote>,",
       "by default stripped of the conversation history the sender quoted themselves (quote_history).",
-      "PUT semantics: any existing draft on the ticket is overwritten.",
+      "PUT semantics: any existing draft on the ticket is overwritten, unless keep_existing is true.",
+      "The signature defaults to the one configured on the ticket's group.",
       "",
       "reply_html validation (always on for universal rules, conditional for configured ones):",
       "- universal: no top-level <p>, no <br><br>, no typed bullet lists (lines starting with - – • *; use <ul><li>),",
@@ -118,8 +180,17 @@ export function registerSharedDraftTools(
         "Lists: <div><ul><li>First</li><li>Second</li></ul></div> with <div><br></div> before and after — " +
         "never lines starting with a dash. End with the greeting; the empty line before the signature is added automatically.",
       ),
-      signature_id: z.number().int().positive().default(1).describe(
-        "Signature ID from /signatures (default: 1).",
+      signature_id: z.number().int().positive().optional().describe(
+        "Signature ID from /signatures. When omitted, the signature of the ticket's group is used " +
+        "(fallback 1). Zammad appends the group signature again below the quote if a different one is set.",
+      ),
+      sign_as: z.string().optional().describe(
+        "Login or e-mail of the agent whose name goes into signature and From display name " +
+        "(default: ZAMMAD_SIGN_AS, else the token owner). For service accounts drafting on behalf of a person.",
+      ),
+      keep_existing: z.boolean().default(false).describe(
+        "If true and the ticket already has a shared draft, leave it untouched and return " +
+        "error DRAFT_EXISTS instead of overwriting it (for automated runs).",
       ),
       extra_cc: z.array(z.string().email()).default([]).describe(
         "Additional CC addresses to add on top of the automatic Reply-All set.",
@@ -136,7 +207,7 @@ export function registerSharedDraftTools(
         "(server default: 'trim').",
       ),
     },
-    async ({ ticket_id, reply_html, signature_id, extra_cc, quote_locale, quote_history }) => {
+    async ({ ticket_id, reply_html, signature_id, sign_as, keep_existing, extra_cc, quote_locale, quote_history }) => {
       const effectiveLocale = quote_locale ?? config.defaultQuoteLocale;
       const effectiveHistory = quote_history ?? config.defaultQuoteHistory;
       const issues = validateReplyHtml(reply_html, {
@@ -161,13 +232,48 @@ export function registerSharedDraftTools(
       }
 
       try {
-        const ref = await findReplyTargetArticle(client, ticket_id);
+        if (keep_existing && (await hasSharedDraft(client, ticket_id))) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    ok: false,
+                    error: "DRAFT_EXISTS",
+                    message: "The ticket already has a shared draft; it was left untouched.",
+                    ticket_url: `https://${client.fqdn()}/#ticket/zoom/${ticket_id}`,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+            isError: true,
+          };
+        }
 
-        const toEmail = extractEmail(ref.from);
+        const ref = await findReplyTargetArticle(client, ticket_id);
+        const signer = await resolveSigner(client, sign_as ?? config.signAs);
+        const groupCtx = await resolveGroupContext(client, ticket_id, signer);
+
+        let toEmail = extractEmail(ref.from);
+        if (!toEmail.includes("@")) {
+          // Web-form and phone articles carry only the customer's name in `from`;
+          // the address is on the ticket's customer, like Zammad's own reply form uses it.
+          const ticket = await client.request<ZammadTicket>(`/tickets/${ticket_id}`);
+          const customer = ticket.customer_id
+            ? await client.request<{ email?: string }>(`/users/${ticket.customer_id}`)
+            : {};
+          toEmail = customer.email?.trim() ?? "";
+        }
         if (!toEmail) {
           throw new Error("The reference article has no 'from' header — reply target is unknown.");
         }
-        const ccList = filterSelfFromCc([ref.to, ref.cc], [...config.selfEmails, toEmail]);
+        const ccList = filterSelfFromCc(
+          [ref.to, ref.cc],
+          [...config.selfEmails, ...groupCtx.ownAddresses, toEmail],
+        );
         const ccKnown = new Set(parseAddressList(ccList.join(", ")).map((a) => a.email.toLowerCase()));
         for (const extra of extra_cc) {
           if (ccKnown.has(extra.toLowerCase())) continue;
@@ -176,12 +282,20 @@ export function registerSharedDraftTools(
         }
         const ccString = ccList.join(", ");
 
-        const subject = `RE: ${stripSubjectPrefix(ref.subject)}`;
+        // Plain subject, like Zammad's own reply form: Zammad prepends its configured reply
+        // prefix (setting ticket_subject_re) at send time, but only for subtype "reply".
+        const subject = stripSubjectPrefix(ref.subject);
         const inReplyTo = ensureMessageIdBrackets(ref.message_id);
 
-        const fromHeader = await buildFromHeader(client, ticket_id);
+        const fromHeader = groupCtx.fromHeader;
+        const effectiveSignatureId = signature_id ?? groupCtx.groupSignatureId ?? 1;
 
-        const renderedSig = await renderSignature(client, signature_id, ticket_id);
+        const renderedSig = await renderSignature(
+          client,
+          effectiveSignatureId,
+          ticket_id,
+          (sign_as ?? config.signAs) ? signer.id : undefined,
+        );
 
         const fullArticle = await client.request<ZammadArticle>(
           `/ticket_articles/${ref.id}`,
@@ -198,7 +312,7 @@ export function registerSharedDraftTools(
           effectiveHistory,
         );
 
-        const finalBody = composeFinalBody(reply_html, renderedSig, signature_id, quote.html);
+        const finalBody = composeFinalBody(reply_html, renderedSig, effectiveSignatureId, quote.html);
 
         const payload = {
           new_article: {
@@ -213,7 +327,7 @@ export function registerSharedDraftTools(
             cc: ccString,
             subject,
             in_reply_to: inReplyTo,
-            subtype: "",
+            subtype: "reply",
           },
           ticket_attributes: {},
         };
@@ -240,6 +354,7 @@ export function registerSharedDraftTools(
                   quote_locale: effectiveLocale,
                   quote_history: effectiveHistory,
                   quote_history_trimmed: quote.trimmed,
+                  signature_id: effectiveSignatureId,
                   draft_id: draftResp.id ?? null,
                 },
                 null,

@@ -22,12 +22,16 @@ export async function renderSignature(
   client: ZammadClient,
   signatureId: number,
   ticketId: number,
+  signAsUserId?: number,
 ): Promise<string> {
   const sigResp = await client.request<{ body?: string }>(`/signatures/${signatureId}`);
   let body = sigResp.body ?? "";
   body = stripTagsInsidePlaceholders(body);
 
-  const userMe = await client.request<Record<string, unknown>>("/users/me", { params: { expand: "true" } });
+  const userMe = await client.request<Record<string, unknown>>(
+    signAsUserId ? `/users/${signAsUserId}` : "/users/me",
+    { params: { expand: "true" } },
+  );
   const ticket = await client.request<Record<string, unknown>>(`/tickets/${ticketId}`, { params: { expand: "true" } });
 
   const cache = new Map<string, Record<string, unknown>>();
