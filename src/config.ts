@@ -47,6 +47,11 @@ export interface ServerConfig {
    * owner. Overridable per tool call via `sign_as`.
    */
   signAs: string;
+  /**
+   * Logins or e-mails of the agents who may send e-mails (ZAMMAD_SEND_USERS). The send tools
+   * are only registered when the token owner is in this list. Empty = nobody can send.
+   */
+  sendUsers: string[];
 }
 
 function parseList(raw: string | undefined): string[] {
@@ -89,5 +94,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     defaultQuoteLocale,
     defaultQuoteHistory,
     signAs: env.ZAMMAD_SIGN_AS?.trim() ?? "",
+    sendUsers: parseList(env.ZAMMAD_SEND_USERS),
   };
 }

@@ -14,6 +14,11 @@ deliberately covers only a narrow set of opinionated workflows.
 - [`zammad_create_shared_draft`](#zammad_create_shared_draft) — Reply-All shared draft with strict reply-HTML validation and signature rendering.
 - [`zammad_get_ticket_thread`](#zammad_get_ticket_thread) — Ticket meta + all articles (with bodies) in one round-trip.
 - [`zammad_add_internal_note`](#zammad_add_internal_note) — Append an internal note (hard-coded `type=note, internal=true`).
+- [`zammad_send_shared_draft`](#sending-e-mails-opt-in) — Send a ticket's shared draft as it stands (opt-in, see below).
+- [`zammad_send_reply`](#sending-e-mails-opt-in) — Send a Reply-All e-mail directly, built like a shared draft (opt-in).
+- [`zammad_list_odoo_references`](#odoo-references) — Odoo records linked to a ticket (needs the Zammad package [zammad-odoo](https://github.com/BM1-de/zammad-odoo)).
+- [`zammad_add_odoo_reference`](#odoo-references) / [`zammad_remove_odoo_reference`](#odoo-references) — Link or unlink an Odoo project, task, order or invoice.
+- [Scheduled Send](#scheduled-send) — List, schedule, edit and cancel timed replies.
 
 ### `zammad_create_shared_draft`
 
@@ -209,6 +214,61 @@ Parameters:
 
 Response: `{ ok, ticket_url, article_id, type, internal }`.
 
+### Scheduled Send
+
+Requires [Scheduled Send](https://github.com/BM1-de/zammad-scheduled-send) on the Zammad instance.
+Use the numeric ticket ID. Read access follows Zammad ticket visibility. The three
+write tools use the same `ZAMMAD_SEND_USERS` checks as direct sending.
+
+- `zammad_list_scheduled_replies` returns the ticket's entries with content, recipients, state, time and revision (`updated_at`).
+- `zammad_schedule_reply` schedules a real e-mail. Supply the complete approved `body` including any signature and quote, `content_type` (text/plain or text/html), `subject`, `to` and optional `cc` as arrays of bare addresses, and a future `send_at` with UTC offset or Z. Set `cancel_on_customer_reply` to true to skip delivery if the customer replies first. Shared drafts stay in place. Attachments are unsupported.
+- `zammad_update_scheduled_reply` changes the time, complete body or subject of a pending entry while retaining its recipients and format.
+- `zammad_cancel_scheduled_reply` cancels a pending entry.
+
+For any write, set `approved: true` only after the user explicitly approves the exact action.
+For an update or cancellation, supply `scheduled_id` and `expected_updated_at` from the reviewed entry.
+The API has no atomic revision check. The client checks before writing and reads back the result.
+On uncertain results, list entries before taking further action. Never retry a write automatically.
+The approval flag records the caller's assertion and cannot verify the chat itself.
+
+### Odoo references
+
+Need the Zammad package [zammad-odoo](https://github.com/BM1-de/zammad-odoo) and use its routes
+under `/api/v1/integration/odoo/ticket/<id>`. They manage what the ticket's "Odoo" sidebar shows.
+
+- `zammad_list_odoo_references` — `ticket_id`. Returns the linked records (`model`, `id`, `title`,
+  `type`, `url`), the Odoo contact and company of the ticket customer, the models the Odoo
+  instance offers and whether timesheet sync is on.
+- `zammad_add_odoo_reference` — `ticket_id` plus `model` (`project.project`, `project.task`,
+  `sale.order`, `account.move`) and `id`, or an Odoo record `url`. With timesheet sync enabled,
+  Zammad then books the ticket's time entries that are not in Odoo yet.
+- `zammad_remove_odoo_reference` — `ticket_id`, `model`, `id`. Removes only the link.
+
+Add and remove return the references after the change. A 404 means the ticket does not exist,
+the package is not installed, or `ZAMMAD_URL` does not end in `/api/v1` exactly once.
+
+### Sending e-mails (opt-in)
+
+Both send tools exist only for agents listed in `ZAMMAD_SEND_USERS`: at start-up the server checks
+the token owner (`/users/me`, login or e-mail) and registers the tools only on a match, and every call
+checks again. Without the variable, nobody can send and clients never see the tools.
+
+- `zammad_send_shared_draft` sends the ticket's shared draft exactly as it stands in Zammad (body,
+  recipients, subject, attachments) via `PUT /tickets/<id>` with the article and `shared_draft_id`, so
+  Zammad removes the draft in the same transaction, like its own reply form. Pass the draft's
+  `updated_at` as `expected_updated_at` to refuse sending when someone changed the draft after it was
+  approved (`DRAFT_CHANGED`).
+- `zammad_send_reply` builds the Reply-All e-mail like `zammad_create_shared_draft` (same parameters
+  and reply-HTML validation) and sends it directly. It refuses while the ticket has a shared draft
+  (`DRAFT_EXISTS`) unless `discard_draft: true`.
+
+Both refuse when a recipient is one of the own addresses (`ZAMMAD_SELF_EMAILS` plus Zammad's sender
+addresses), when there is no recipient, or when a pending state lacks `pending_time`. Optional `state`
+(by name, e.g. `closed`) and `pending_time` change the ticket in the same request; without `state`
+it stays as it is.
+
+Response: `{ ok, ticket_url, article_id, to, cc, subject, state, draft_removed, … }`.
+
 ## Setup
 
 ```bash
@@ -232,6 +292,7 @@ Node 18 or higher.
 | `ZAMMAD_BANNED_NAMES` | no | Comma-separated list of name patterns the reply body must not contain (typically: your own name, because the signature already supplies it). Default: empty. |
 | `ZAMMAD_REQUIRED_GREETING` | no | If set, every reply body must contain this string (case-insensitive). Default: empty. |
 | `ZAMMAD_QUOTE_LOCALE` | no | Default locale for the quote-block lead-in. Either `en` (default) or `de`. Per-call overridable via the `quote_locale` tool parameter. |
+| `ZAMMAD_SEND_USERS` | no | Comma-separated logins or e-mails of the agents who may send e-mails with the send tools. Default: empty (send tools disabled). |
 | `ZAMMAD_QUOTE_HISTORY` | no | How much of the referenced article to quote: `trim` (default — drop the history the sender quoted themselves) or `full` (quote verbatim). Per-call overridable via the `quote_history` tool parameter. |
 
 See `.env.example` for a starter file.

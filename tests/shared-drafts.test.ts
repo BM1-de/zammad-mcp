@@ -23,6 +23,7 @@ const config: ServerConfig = {
   defaultQuoteLocale: "de",
   defaultQuoteHistory: "trim",
   signAs: "",
+  sendUsers: [],
 };
 
 // Runs zammad_create_shared_draft against canned responses and captures the PUT

@@ -138,11 +138,139 @@ async function resolveGroupContext(
   };
 }
 
-async function hasSharedDraft(client: ZammadClient, ticketId: number): Promise<boolean> {
+export async function hasSharedDraft(client: ZammadClient, ticketId: number): Promise<boolean> {
   const resp = await client.request<{ shared_draft_id?: number | null }>(
     `/tickets/${ticketId}/shared_draft`,
   );
   return resp.shared_draft_id != null;
+}
+
+/** Parameters shared by every tool that writes a reply (draft or direct send). */
+export interface ReplyArgs {
+  ticket_id: number;
+  reply_html: string;
+  signature_id?: number;
+  sign_as?: string;
+  extra_cc: string[];
+  quote_locale?: "en" | "de";
+  quote_history?: "trim" | "full";
+}
+
+export interface BuiltReply {
+  article: Record<string, unknown>;
+  meta: Record<string, unknown>;
+}
+
+/** Validation issues of reply_html under the configured rules (empty = valid). */
+export function replyHtmlIssues(config: ServerConfig, replyHtml: string, quoteLocale?: "en" | "de") {
+  return validateReplyHtml(replyHtml, {
+    bannedNamePatterns: config.bannedNamePatterns,
+    requiredGreeting: config.requiredGreeting,
+    locale: quoteLocale ?? config.defaultQuoteLocale,
+  });
+}
+
+/**
+ * Builds the Reply-All e-mail article for a ticket: recipients, subject, signature and quote.
+ * Does not validate reply_html (see replyHtmlIssues) and writes nothing.
+ */
+export async function buildReplyArticle(
+  client: ZammadClient,
+  config: ServerConfig,
+  args: ReplyArgs,
+): Promise<BuiltReply> {
+  const { ticket_id, reply_html, signature_id, sign_as, extra_cc, quote_locale, quote_history } = args;
+  const effectiveLocale = quote_locale ?? config.defaultQuoteLocale;
+  const effectiveHistory = quote_history ?? config.defaultQuoteHistory;
+  const ref = await findReplyTargetArticle(client, ticket_id);
+  const signer = await resolveSigner(client, sign_as ?? config.signAs);
+  const groupCtx = await resolveGroupContext(client, ticket_id, signer);
+
+  let toEmail = extractEmail(ref.from);
+  if (!toEmail.includes("@")) {
+    // Web-form and phone articles carry only the customer's name in `from`;
+    // the address is on the ticket's customer, like Zammad's own reply form uses it.
+    const ticket = await client.request<ZammadTicket>(`/tickets/${ticket_id}`);
+    const customer = ticket.customer_id
+      ? await client.request<{ email?: string }>(`/users/${ticket.customer_id}`)
+      : {};
+    toEmail = customer.email?.trim() ?? "";
+  }
+  if (!toEmail) {
+    throw new Error("The reference article has no 'from' header — reply target is unknown.");
+  }
+  const ccList = filterSelfFromCc(
+    [ref.to, ref.cc],
+    [...config.selfEmails, ...groupCtx.ownAddresses, toEmail],
+  );
+  const ccKnown = new Set(parseAddressList(ccList.join(", ")).map((a) => a.email.toLowerCase()));
+  for (const extra of extra_cc) {
+    if (ccKnown.has(extra.toLowerCase())) continue;
+    ccKnown.add(extra.toLowerCase());
+    ccList.push(extra);
+  }
+  const ccString = ccList.join(", ");
+
+  // Plain subject, like Zammad's own reply form: Zammad prepends its configured reply
+  // prefix (setting ticket_subject_re) at send time, but only for subtype "reply".
+  const subject = stripSubjectPrefix(ref.subject);
+  const inReplyTo = ensureMessageIdBrackets(ref.message_id);
+
+  const fromHeader = groupCtx.fromHeader;
+  const effectiveSignatureId = signature_id ?? groupCtx.groupSignatureId ?? 1;
+
+  const renderedSig = await renderSignature(
+    client,
+    effectiveSignatureId,
+    ticket_id,
+    (sign_as ?? config.signAs) ? signer.id : undefined,
+  );
+
+  const fullArticle = await client.request<ZammadArticle>(
+    `/ticket_articles/${ref.id}`,
+  );
+  const originalBody = fullArticle.body ?? "";
+  if (!ref.created_at) {
+    throw new Error(`Article ${ref.id} has no created_at — cannot build a quote-block date.`);
+  }
+  const quote = buildQuoteBlock(
+    ref.created_at,
+    ref.from ?? "",
+    originalBody,
+    effectiveLocale,
+    effectiveHistory,
+  );
+
+  const finalBody = composeFinalBody(reply_html, renderedSig, effectiveSignatureId, quote.html);
+
+  return {
+    article: {
+      body: finalBody,
+      type: "email",
+      type_id: 1,
+      sender_id: 1,
+      content_type: "text/html",
+      internal: false,
+      from: fromHeader,
+      to: toEmail,
+      cc: ccString,
+      subject,
+      in_reply_to: inReplyTo,
+      subtype: "reply",
+    },
+    meta: {
+      to: toEmail,
+      cc: ccString,
+      from: fromHeader,
+      subject,
+      in_reply_to: inReplyTo,
+      reference_article_id: ref.id,
+      quote_locale: effectiveLocale,
+      quote_history: effectiveHistory,
+      quote_history_trimmed: quote.trimmed,
+      signature_id: effectiveSignatureId,
+    },
+  };
 }
 
 export function registerSharedDraftTools(
@@ -208,13 +336,7 @@ export function registerSharedDraftTools(
       ),
     },
     async ({ ticket_id, reply_html, signature_id, sign_as, keep_existing, extra_cc, quote_locale, quote_history }) => {
-      const effectiveLocale = quote_locale ?? config.defaultQuoteLocale;
-      const effectiveHistory = quote_history ?? config.defaultQuoteHistory;
-      const issues = validateReplyHtml(reply_html, {
-        bannedNamePatterns: config.bannedNamePatterns,
-        requiredGreeting: config.requiredGreeting,
-        locale: effectiveLocale,
-      });
+      const issues = replyHtmlIssues(config, reply_html, quote_locale);
       if (issues.length > 0) {
         return {
           content: [
@@ -253,84 +375,10 @@ export function registerSharedDraftTools(
           };
         }
 
-        const ref = await findReplyTargetArticle(client, ticket_id);
-        const signer = await resolveSigner(client, sign_as ?? config.signAs);
-        const groupCtx = await resolveGroupContext(client, ticket_id, signer);
-
-        let toEmail = extractEmail(ref.from);
-        if (!toEmail.includes("@")) {
-          // Web-form and phone articles carry only the customer's name in `from`;
-          // the address is on the ticket's customer, like Zammad's own reply form uses it.
-          const ticket = await client.request<ZammadTicket>(`/tickets/${ticket_id}`);
-          const customer = ticket.customer_id
-            ? await client.request<{ email?: string }>(`/users/${ticket.customer_id}`)
-            : {};
-          toEmail = customer.email?.trim() ?? "";
-        }
-        if (!toEmail) {
-          throw new Error("The reference article has no 'from' header — reply target is unknown.");
-        }
-        const ccList = filterSelfFromCc(
-          [ref.to, ref.cc],
-          [...config.selfEmails, ...groupCtx.ownAddresses, toEmail],
-        );
-        const ccKnown = new Set(parseAddressList(ccList.join(", ")).map((a) => a.email.toLowerCase()));
-        for (const extra of extra_cc) {
-          if (ccKnown.has(extra.toLowerCase())) continue;
-          ccKnown.add(extra.toLowerCase());
-          ccList.push(extra);
-        }
-        const ccString = ccList.join(", ");
-
-        // Plain subject, like Zammad's own reply form: Zammad prepends its configured reply
-        // prefix (setting ticket_subject_re) at send time, but only for subtype "reply".
-        const subject = stripSubjectPrefix(ref.subject);
-        const inReplyTo = ensureMessageIdBrackets(ref.message_id);
-
-        const fromHeader = groupCtx.fromHeader;
-        const effectiveSignatureId = signature_id ?? groupCtx.groupSignatureId ?? 1;
-
-        const renderedSig = await renderSignature(
-          client,
-          effectiveSignatureId,
-          ticket_id,
-          (sign_as ?? config.signAs) ? signer.id : undefined,
-        );
-
-        const fullArticle = await client.request<ZammadArticle>(
-          `/ticket_articles/${ref.id}`,
-        );
-        const originalBody = fullArticle.body ?? "";
-        if (!ref.created_at) {
-          throw new Error(`Article ${ref.id} has no created_at — cannot build a quote-block date.`);
-        }
-        const quote = buildQuoteBlock(
-          ref.created_at,
-          ref.from ?? "",
-          originalBody,
-          effectiveLocale,
-          effectiveHistory,
-        );
-
-        const finalBody = composeFinalBody(reply_html, renderedSig, effectiveSignatureId, quote.html);
-
-        const payload = {
-          new_article: {
-            body: finalBody,
-            type: "email",
-            type_id: 1,
-            sender_id: 1,
-            content_type: "text/html",
-            internal: false,
-            from: fromHeader,
-            to: toEmail,
-            cc: ccString,
-            subject,
-            in_reply_to: inReplyTo,
-            subtype: "reply",
-          },
-          ticket_attributes: {},
-        };
+        const reply = await buildReplyArticle(client, config, {
+          ticket_id, reply_html, signature_id, sign_as, extra_cc, quote_locale, quote_history,
+        });
+        const payload = { new_article: reply.article, ticket_attributes: {} };
 
         const draftResp = await client.request<{ id?: number }>(
           `/tickets/${ticket_id}/shared_draft`,
@@ -345,16 +393,7 @@ export function registerSharedDraftTools(
                 {
                   ok: true,
                   ticket_url: `https://${client.fqdn()}/#ticket/zoom/${ticket_id}`,
-                  to: toEmail,
-                  cc: ccString,
-                  from: fromHeader,
-                  subject,
-                  in_reply_to: inReplyTo,
-                  reference_article_id: ref.id,
-                  quote_locale: effectiveLocale,
-                  quote_history: effectiveHistory,
-                  quote_history_trimmed: quote.trimmed,
-                  signature_id: effectiveSignatureId,
+                  ...reply.meta,
                   draft_id: draftResp.id ?? null,
                 },
                 null,
